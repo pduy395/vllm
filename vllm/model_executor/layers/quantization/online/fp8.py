@@ -255,6 +255,7 @@ class Fp8PerTensorOnlineLinearMethod(OnlineLinearBase):
                     "Online FP8 backend cannot use pre-processed weights"
                 )
             layer.input_scale = None
+            expose_input_quant_key(layer, self.fp8_linear)
             layer._already_called_process_weights_after_loading = True
             return
 
@@ -275,6 +276,9 @@ class Fp8PerTensorOnlineLinearMethod(OnlineLinearBase):
         replace_parameter(layer, "weight_scale", weight_scale.data)
 
         self.fp8_linear.process_weights_after_loading(layer)
+        # Lets fused producers (act+quant, norm+quant) hand this layer a
+        # per-token pre-quantized activation instead of the bf16 input.
+        expose_input_quant_key(layer, self.fp8_linear)
         self.release_requantization_source_weights(layer)
 
         # Prevent duplicate processing (e.g., during weight reload)

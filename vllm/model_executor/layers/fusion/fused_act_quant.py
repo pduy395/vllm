@@ -25,10 +25,14 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 from vllm.model_executor.layers.fusion.relu2_fp8_quant import (
     relu_squared_static_fp8_quant,
 )
+from vllm.model_executor.layers.fusion.silu_mul_per_token_quant import (
+    silu_and_mul_fp8_dynamic_token,
+)
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Dynamic128Sym,
+    kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
     kNvfp4Dynamic,
 )
@@ -187,6 +191,10 @@ if current_platform.is_cuda() and current_platform.has_device_capability(90):
 # Add CUDA-specific entries for dynamic block quantization
 if current_platform.is_cuda_alike():
     _FUSED_ACT_QUANT[(SiluAndMul, kFp8Dynamic128Sym)] = _silu_and_mul_fp8_dynamic_128
+
+# Dynamic per-token FP8 (e.g. online FP8 linears on CUTLASS): Triton kernel.
+if current_platform.is_cuda():
+    _FUSED_ACT_QUANT[(SiluAndMul, kFp8DynamicTokenSym)] = silu_and_mul_fp8_dynamic_token
 
 # Add NVFP4 if supported (requires SM100+)
 if current_platform.is_cuda() and hasattr(torch.ops._C, "silu_and_mul_nvfp4_quant"):

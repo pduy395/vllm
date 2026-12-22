@@ -889,6 +889,21 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         if self.speculative_config is not None:
             logger.info_once("GDN spec decode kernel: %s", self.gdn_decode_kernel)
+        # Batches with more tokens than this always contain a prefill and run
+        # eagerly (they exceed both the largest CUDA graph and any decode-only
+        # batch), so forward_cuda can send them down the strided gated-norm
+        # path instead of the packed op, which zero-fills core_attn_out and
+        # copies z, b and a only to reach the same _forward_core for prefills.
+        self._fused_gdn_spec_decode_max_tokens = 0
+        if self.enable_fused_gdn_spec_decode:
+            assert self.speculative_config is not None
+            max_decode_tokens = vllm_config.scheduler_config.max_num_seqs * (
+                1 + self.speculative_config.num_speculative_tokens
+            )
+            self._fused_gdn_spec_decode_max_tokens = max(
+                vllm_config.compilation_config.max_cudagraph_capture_size or 0,
+                max_decode_tokens,
+            )
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -1334,6 +1349,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.enable_fused_gdn_spec_decode
             and hidden_states.dtype == torch.bfloat16
             and self.norm.weight.dtype in (torch.bfloat16, torch.float32)
+            and not (
+                num_tokens > self._fused_gdn_spec_decode_max_tokens
+                and self._fused_gdn_gated_rms_norm is not None
+                and not self.gqa_interleaved_layout
+            )
         )
         if use_fused_gdn_spec_decode:
             core_attn_out = torch.zeros(
