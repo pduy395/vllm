@@ -4,6 +4,7 @@
 
 Tests all fusion paths in _FUSED_ACT_QUANT:
 - kFp8StaticTensorSym: all platforms
+- kFp8DynamicTokenSym: CUDA SM90+ only
 - kFp8Dynamic128Sym: CUDA only
 - kNvfp4Dynamic: CUDA SM100+ only
 """
@@ -38,6 +39,7 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
+    kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
     kFp8StaticTensorSym,
     kNvfp4Dynamic,
@@ -142,6 +144,43 @@ def test_manual_fusion_fp8_static_with_linear(
             atol=5e-2,
             rtol=5e-2,
         )
+
+
+@pytest.mark.parametrize("num_tokens", [1, 64])
+def test_manual_fusion_fp8_dynamic_token_with_cutlass_linear(num_tokens: int):
+    """The fused per-token producer quantizes exactly like the CUTLASS linear's
+    own input quantization, so both paths give the same output."""
+    if (SiluAndMul, kFp8DynamicTokenSym) not in _FUSED_ACT_QUANT:
+        pytest.skip("kFp8DynamicTokenSym fusion not available")
+    supported, reason = CutlassFp8LinearKernel.is_supported()
+    if not supported:
+        pytest.skip(reason)
+
+    dtype, hidden_size = torch.bfloat16, 256
+    g = torch.Generator(device="cuda").manual_seed(0)
+    x = torch.randn(
+        num_tokens, hidden_size * 2, generator=g, device="cuda", dtype=dtype
+    )
+    config = VllmConfig(compilation_config=CompilationConfig(custom_ops=["all"]))
+    with set_current_vllm_config(config):
+        silu_and_mul = SiluAndMul()
+        fp8_linear = TestFP8Layer(
+            weight_shape=(hidden_size, hidden_size),
+            activation_quant_key=kFp8DynamicTokenSym,
+            weight_quant_key=kFp8StaticTensorSym,
+            force_kernel=CutlassFp8LinearKernel,
+            input_dtype=dtype,
+            out_dtype=dtype,
+            device="cuda",
+        )
+        result_unfused = fp8_linear(maybe_fused_act_quant(silu_and_mul, x, fp8_linear))
+
+        expose_input_quant_key(fp8_linear, fp8_linear.kernel)
+        y_fused = maybe_fused_act_quant(silu_and_mul, x, fp8_linear)
+        assert isinstance(y_fused, QuantizedActivation)
+        assert y_fused.quant_key == kFp8DynamicTokenSym
+        assert y_fused.scale.shape == (num_tokens, 1)
+        assert torch.equal(fp8_linear(y_fused), result_unfused)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])

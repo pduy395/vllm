@@ -25,6 +25,9 @@ from vllm.model_executor.layers.activation import (
     ReLUSquaredActivation,
     SiluAndMul,
 )
+from vllm.model_executor.layers.fused_moe.silu_mul_token_quant import (
+    silu_mul_token_quant,
+)
 from vllm.model_executor.layers.fusion.act_nvfp4_quant import (
     _act_nvfp4_max_rows,
     act_nvfp4_quant,
@@ -111,6 +114,21 @@ def _silu_and_mul_fp8_dynamic_128(
 ) -> QuantizedActivation:
     """SiluAndMul + FP8 dynamic per-group (group=128) quantization."""
     return _silu_and_mul_fp8_dynamic_block(x, linear, 128, kFp8Dynamic128Sym)
+
+
+def _silu_and_mul_fp8_dynamic_token(
+    x: torch.Tensor, linear: LinearBase
+) -> QuantizedActivation:
+    """SiluAndMul + FP8 dynamic per-token quantization."""
+    out_shape = x.shape[:-1] + (x.shape[-1] // 2,)
+    q, scale = silu_mul_token_quant(x.reshape(-1, x.shape[-1]))
+    return QuantizedActivation(
+        data=q.view(out_shape),
+        scale=scale,
+        orig_dtype=x.dtype,
+        orig_shape=out_shape,
+        quant_key=kFp8DynamicTokenSym,
+    )
 
 
 def _silu_and_mul_nvfp4_dynamic(
@@ -279,6 +297,13 @@ if current_platform.is_rocm():
     _FUSED_ACT_QUANT[_GELU_TOKEN_FP8_KEY] = gelu_tanh_mul_fp8_per_token_quant
     _FUSED_ACT_QUANT_SUPPORT[_GELU_TOKEN_FP8_KEY] = (
         _gelu_tanh_mul_fp8_per_token_supported
+    )
+
+# On sm_89 Triton converts fp32 to FP8 through fp16, which rounds twice and does
+# not match `scaled_fp8_quant`.
+if current_platform.is_cuda() and current_platform.has_device_capability(90):
+    _FUSED_ACT_QUANT[(SiluAndMul, kFp8DynamicTokenSym)] = (
+        _silu_and_mul_fp8_dynamic_token
     )
 
 # Add CUDA-specific entries for dynamic block quantization

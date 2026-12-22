@@ -111,6 +111,24 @@ def test_silu_mul_token_quant(overrides):
     _assert_matches(q[keep], s[keep], ref_q[keep], ref_s[keep])
 
 
+# The dense `maybe_fused_act_quant` path, where the FP8 consumer expects exactly the
+# unfused output. 768 masks the tail of a single block; 5000 and 17408 exceed one
+# block and take the two-pass path, 5000 with a partial last block.
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.has_device_capability(90)),
+    reason="exact FP8 conversion needs CUDA SM90+",
+)
+@pytest.mark.parametrize("hidden", [768, 4096, 5000, 17408])
+def test_silu_mul_token_quant_matches_unfused_exactly(hidden):
+    set_random_seed(0)
+    x = torch.randn(65, 2 * hidden, device="cuda", dtype=torch.bfloat16) * 3
+    x[:16] *= 1e-3  # small rows exercise the minimum scale
+    ref_q, ref_s = _reference(x)
+    q, s = silu_mul_token_quant(x)
+    assert torch.equal(s, ref_s)
+    assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
+
+
 @rocm_only
 def test_silu_mul_token_quant_skips_out_of_range_ids():
     """Ids outside [0, num_experts) are dropped like `moe_align_block_size` does,
