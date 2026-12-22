@@ -3,9 +3,11 @@
 """Gemma (1 + w) add-RMSNorm fused with the consumer linear's input quant.
 
 Replaces ``gemma_fused_add_rmsnorm`` followed by a standalone static FP8
-(``scaled_fp8_quant``) or NVFP4 (``scaled_fp4_quant``) kernel. The quantized
-values are computed from the bf16-rounded normed activation with the same
-scale arithmetic as those kernels, so codes match the unfused chain.
+(``scaled_fp8_quant``), dynamic per-token FP8
+(``dynamic_per_token_scaled_fp8_quant``) or NVFP4 (``scaled_fp4_quant``)
+kernel. The quantized values are computed from the bf16-rounded normed
+activation with the same scale arithmetic as those kernels, so codes match the
+unfused chain.
 """
 
 import torch
@@ -16,6 +18,8 @@ from vllm.utils.math_utils import round_up
 
 FP8_DTYPE = torch.float8_e4m3fn
 FP8_MAX = tl.constexpr(448.0)
+# min_scaling_factor in csrc/quantization/w8a8/fp8/common.cuh.
+FP8_MIN_SCALE = tl.constexpr(1.0 / (448.0 * 512.0))
 
 
 @triton.jit
@@ -66,6 +70,7 @@ def _gemma_add_rms_norm_quant_kernel(
     H: tl.constexpr,
     HAS_RESIDUAL: tl.constexpr,
     QUANT_NVFP4: tl.constexpr,
+    PER_TOKEN: tl.constexpr,
     WRITE_Y: tl.constexpr,
     launch_pdl: tl.constexpr,
     TRIGGER_EARLY: tl.constexpr,
@@ -91,7 +96,8 @@ def _gemma_add_rms_norm_quant_kernel(
     if HAS_RESIDUAL:
         r = tl.load(res_ptr + row * H + cols, mask=mask, other=0.0)
     w = tl.load(w_ptr + cols, mask=mask, other=0.0)
-    scale = tl.load(scale_ptr)
+    if not PER_TOKEN:
+        scale = tl.load(scale_ptr)
 
     h = x.to(tl.float32)
     if HAS_RESIDUAL:
@@ -130,6 +136,14 @@ def _gemma_add_rms_norm_quant_kernel(
             + (g & 3)
         )
         tl.store(sf_ptr + sf_off, sf_fp8, mask=g < H // 16)
+    elif PER_TOKEN:
+        # dynamic_per_token_scaled_fp8_quant numerics; scale_ptr is (M, 1).
+        token_scale = tl.maximum(
+            tl.math.div_rn(tl.max(tl.abs(y)), FP8_MAX), FP8_MIN_SCALE
+        )
+        tl.store(scale_ptr + row, token_scale)
+        q = tl.clamp(tl.math.div_rn(y, token_scale), -FP8_MAX, FP8_MAX)
+        tl.store(q_ptr + row * H + cols, q, mask=mask)
     else:
         inv_scale = tl.math.div_rn(1.0, scale)
         q = tl.clamp(y * inv_scale, -FP8_MAX, FP8_MAX)
@@ -144,7 +158,7 @@ def gemma_add_rms_norm_quant(
     residual: torch.Tensor | None,
     weight: torch.Tensor,
     eps: float,
-    scale: torch.Tensor,
+    scale: torch.Tensor | None,
     nvfp4: bool,
     write_y: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -155,8 +169,8 @@ def gemma_add_rms_norm_quant(
         residual: same shape as x, or None. Updated in place to x + residual.
         weight: (hidden,) Gemma norm weight; the norm scales by (1 + weight).
         eps: RMS norm epsilon.
-        scale: FP8: the static per-tensor input scale. NVFP4: the global
-            scale (``input_global_scale_inv``).
+        scale: FP8: the static per-tensor input scale, or None for dynamic
+            per-token FP8. NVFP4: the global scale (``input_global_scale_inv``).
         nvfp4: quantize to NVFP4 with swizzled 128x4 block scales instead of
             static FP8.
         write_y: also return the bf16 normed activation.
@@ -164,7 +178,8 @@ def gemma_add_rms_norm_quant(
     Returns:
         ``(q, block_scale, y)``: quantized data (fp8, or packed fp4 uint8),
         NVFP4 block scales (fp8, ``(round_up(M, 128), round_up(H // 16, 4))``;
-        rows >= M are left unwritten) or ``scale`` for FP8, and the normed
+        rows >= M are left unwritten), ``scale`` for static FP8 or the
+        float32 ``(M, 1)`` per-token scales for dynamic FP8, and the normed
         activation (or None).
 
     """
@@ -172,7 +187,9 @@ def gemma_add_rms_norm_quant(
     assert x.dtype in (torch.bfloat16, torch.float16)
     assert residual is None or (residual.shape == x.shape and residual.is_contiguous())
     assert weight.shape == (x.shape[1],) and weight.is_contiguous()
-    assert scale.numel() == 1 and scale.dtype == torch.float32
+    per_token = scale is None
+    assert not (per_token and nvfp4)
+    assert per_token or (scale.numel() == 1 and scale.dtype == torch.float32)
     M, H = x.shape
     if nvfp4:
         # Whole 4-column scale tiles: padded scale columns are not written.
@@ -185,7 +202,11 @@ def gemma_add_rms_norm_quant(
         ).view(FP8_DTYPE)
     else:
         q = torch.empty((M, H), dtype=FP8_DTYPE, device=x.device)
-        block_scale = scale
+        block_scale = (
+            torch.empty((M, 1), dtype=torch.float32, device=x.device)
+            if per_token
+            else scale
+        )
     y = torch.empty_like(x) if write_y else None
     if M == 0:
         return q, block_scale, y
@@ -197,7 +218,7 @@ def gemma_add_rms_norm_quant(
         x,
         residual if residual is not None else x,
         weight,
-        scale,
+        block_scale if per_token else scale,
         q,
         block_scale,
         y if y is not None else x,
@@ -205,6 +226,7 @@ def gemma_add_rms_norm_quant(
         H=H,
         HAS_RESIDUAL=residual is not None,
         QUANT_NVFP4=nvfp4,
+        PER_TOKEN=per_token,
         WRITE_Y=write_y,
         num_warps=16 if max_m_16_warps >= M else 4,
         launch_pdl=current_platform.is_arch_support_pdl(),
