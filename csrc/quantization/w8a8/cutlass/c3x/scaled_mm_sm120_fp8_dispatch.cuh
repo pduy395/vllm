@@ -91,6 +91,21 @@ struct sm120_fp8_config_default {
 
 template <typename InType, typename OutType,
           template <typename, typename, typename> typename Epilogue>
+struct sm120_fp8_config_large {
+  static_assert(std::is_same<InType, cutlass::float_e4m3_t>());
+  // A 256x128 tile halves the A/B reloads per output element compared to
+  // 128x128; it is only faster once M is large enough to fill all SMs.
+  using KernelSchedule = cutlass::gemm::KernelTmaWarpSpecializedCooperative;
+  using EpilogueSchedule = cutlass::epilogue::collective::EpilogueScheduleAuto;
+  using TileShape = Shape<_256, _128, _64>;
+  using ClusterShape = Shape<_1, _1, _1>;
+  using Cutlass3xGemm =
+      cutlass_3x_gemm_sm120<InType, OutType, Epilogue, TileShape, ClusterShape,
+                            KernelSchedule, EpilogueSchedule>;
+};
+
+template <typename InType, typename OutType,
+          template <typename, typename, typename> typename Epilogue>
 struct sm120_fp8_config_M64 {
   static_assert(std::is_same<InType, cutlass::float_e4m3_t>());
   // SM120 Cooperative kernel requires Tile M >= 128.
@@ -169,6 +184,14 @@ inline void cutlass_gemm_sm120_fp8_dispatch(torch::stable::Tensor& out,
     using Cutlass3xGemmM64 =
         typename sm120_fp8_config_M64<InType, OutType, Epilogue>::Cutlass3xGemm;
     return cutlass_gemm_caller<Cutlass3xGemmM64>(
+        out, a, b, std::forward<EpilogueArgs>(args)...);
+  }
+
+  if (M > 512) {
+    using Cutlass3xGemmLarge =
+        typename sm120_fp8_config_large<InType, OutType,
+                                        Epilogue>::Cutlass3xGemm;
+    return cutlass_gemm_caller<Cutlass3xGemmLarge>(
         out, a, b, std::forward<EpilogueArgs>(args)...);
   }
 
